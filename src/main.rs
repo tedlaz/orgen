@@ -43,6 +43,8 @@ enum Msg {
     Generate,
     Open,
     Settings,
+    AddImages,
+    ClearImages,
     Models(usize, Result<Vec<Model>, String>),
     Credits(Result<String, String>),
     Status(String),
@@ -56,6 +58,42 @@ struct Model {
     params: Value, // {name: {type, values | min/max}}
     price: String,
     skus: Value, // video per-second prices, Null for image/audio
+    slots: Vec<String>, // input files it accepts: "first_frame"/"last_frame" (video), "reference" × max (image), "voice" × max (audio)
+}
+
+/// Input files as API content parts, sent inline as base64 data URLs.
+fn input_parts(files: &[(PathBuf, String)]) -> Result<Vec<Value>, String> {
+    files.iter().map(|(p, role)| {
+        let b = STANDARD.encode(fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?);
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        if role == "voice" {
+            let mime = match ext.as_str() { "mp3" => "mpeg", "m4a" => "mp4", "" => "wav", e => e };
+            return Ok(json!({"type": "input_audio", "input_audio": {"data": format!("data:audio/{mime};base64,{b}")}}));
+        }
+        let mime = match ext.as_str() { "jpg" | "jpeg" => "jpeg", "webp" => "webp", "gif" => "gif", _ => "png" };
+        let mut v = json!({"type": "image_url", "image_url": {"url": format!("data:image/{mime};base64,{b}")}});
+        if role != "reference" {
+            v["frame_type"] = json!(role);
+        }
+        Ok(v)
+    }).collect()
+}
+
+#[test]
+fn input_parts_build() {
+    let p = std::env::temp_dir().join("orgen_test.png");
+    fs::write(&p, [137, 80, 78, 71]).unwrap();
+    let v = input_parts(&[(p.clone(), "first_frame".into()), (p.with_extension("JPG"), "reference".into())]);
+    assert!(v.is_err()); // second file doesn't exist
+    let v = input_parts(&[(p.clone(), "first_frame".into()), (p.clone(), "reference".into())]).unwrap();
+    assert_eq!(v[0]["image_url"]["url"], "data:image/png;base64,iVBORw==");
+    assert_eq!(v[0]["frame_type"], "first_frame");
+    assert!(v[1].get("frame_type").is_none());
+    let a = p.with_extension("mp3");
+    fs::copy(&p, &a).unwrap();
+    let v = input_parts(&[(a.clone(), "voice".into())]).unwrap();
+    assert_eq!(v[0], json!({"type": "input_audio", "input_audio": {"data": "data:audio/mpeg;base64,iVBORw=="}}));
+    let _ = (fs::remove_file(p), fs::remove_file(a));
 }
 
 /// Estimated video cost from the per-second SKUs and the chosen options.
@@ -234,11 +272,21 @@ impl Api {
             .iter().filter_map(|m| {
                 let id = m["id"].as_str()?.to_string();
                 let price = if video { price_text(&m["pricing_skus"], true) } else { price_text(&pricing.get(&id).cloned().unwrap_or_default(), false) };
+                let slots = if video {
+                    m["supported_frame_images"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(String::from)).collect()
+                } else {
+                    // speech: voice-cloning samples; image: reference images
+                    let (input, role) = if modality == "speech" { ("audio", "voice") } else { ("image", "reference") };
+                    let refs = m["input_modalities"].as_array().into_iter().flatten()
+                        .find(|i| i["type"] == input).and_then(|i| i["supported_inputs"]["references"]["max"].as_u64()).unwrap_or(0);
+                    vec![role.to_string(); refs as usize]
+                };
                 Some(Model {
                     name: m["name"].as_str().unwrap_or("").to_string(),
                     params: m["output_modalities"][0]["supported_parameters"].clone(),
                     price,
                     skus: if video { m["pricing_skus"].clone() } else { Value::Null },
+                    slots,
                     id,
                 })
             }).collect();
@@ -327,7 +375,7 @@ fn load_cfg(name: &str) -> Option<String> {
 /// Model lists are cached on disk so they show instantly at startup; refreshed in the background.
 fn save_models(kind: usize, ms: &[Model]) {
     let v: Vec<Value> = ms.iter()
-        .map(|m| json!({"id": m.id, "name": m.name, "params": m.params, "price": m.price, "skus": m.skus}))
+        .map(|m| json!({"id": m.id, "name": m.name, "params": m.params, "price": m.price, "skus": m.skus, "slots": m.slots}))
         .collect();
     store_cfg(&format!("models_{}.json", KINDS[kind].2), &Value::Array(v).to_string());
 }
@@ -340,6 +388,7 @@ fn load_models(kind: usize) -> Option<Vec<Model>> {
         params: m["params"].clone(),
         price: m["price"].as_str().unwrap_or("").to_string(),
         skus: m["skus"].clone(),
+        slots: m["slots"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect(),
     })).collect()
 }
 
@@ -550,6 +599,31 @@ fn fit_params(main: &mut Flex, g: &mut Group, n: usize) {
     main.redraw();
 }
 
+/// Re-lay the main column after a row is shown or hidden, without moving the param fields.
+fn relayout(main: &mut Flex, g: &mut Group) {
+    g.make_resizable(false);
+    main.layout();
+    g.make_resizable(true);
+    main.redraw();
+}
+
+/// "first frame: a.png  ·  last frame: (optional)" for video, "2 / 14 reference images  a.png, b.png" for image,
+/// "1 / 3 voice samples  me.wav" for audio.
+fn img_text(imgs: &[(PathBuf, String)], slots: &[String]) -> String {
+    let name = |p: &PathBuf| p.file_name().unwrap_or_default().to_string_lossy().to_string();
+    if let Some(what) = match slots.first().map(String::as_str) {
+        None | Some("reference") => Some("reference images"),
+        Some("voice") => Some("voice samples"),
+        _ => None,
+    } {
+        let names: Vec<String> = imgs.iter().map(|(p, _)| name(p)).collect();
+        return format!("{} / {} {what}  {}", imgs.len(), slots.len(), names.join(", "));
+    }
+    slots.iter().enumerate().map(|(i, s)| {
+        format!("{}: {}", s.replace('_', " "), imgs.get(i).map_or("(optional)".into(), |(p, _)| name(p)))
+    }).collect::<Vec<_>>().join("   ·   ")
+}
+
 /// Read the form into request fields; empty / "default" fields are left out.
 fn collect(params: &[Param]) -> Result<Map<String, Value>, String> {
     let mut m = Map::new();
@@ -727,6 +801,18 @@ fn main() {
     prompt.set_selection_color(c(ACCENT));
     prompt.set_scrollbar_size(10);
     main.fixed(&prompt, 130);
+    let mut irow = Flex::default().row();
+    irow.set_pad(8);
+    let mut add_img = btn(Button::default().with_label("Add image..."), FIELD, TEXT);
+    add_img.emit(s, Msg::AddImages);
+    irow.fixed(&add_img, 120);
+    let mut img_lbl = label(0, 0, 0, 0, "", 13, MUTED);
+    let mut b = btn(Button::default().with_label("Clear"), FIELD, TEXT);
+    b.emit(s, Msg::ClearImages);
+    irow.fixed(&b, 70);
+    irow.end();
+    main.fixed(&irow, 32);
+    irow.hide(); // shown only for models that take input images
     let mut row = Flex::default().row();
     row.set_pad(8);
     let mut model_lbl = label(0, 0, 0, 0, "Pick a model from the list", 14, MUTED);
@@ -793,6 +879,8 @@ fn main() {
     let mut params: Vec<Param> = vec![];
     let mut skus = Value::Null; // selected video model's per-second prices
     let mut sel: Option<String> = None;
+    let mut slots: Vec<String> = vec![]; // selected model's input-image roles
+    let mut imgs: Vec<(PathBuf, String)> = vec![]; // chosen input images with their role, in slot order
     let mut last: Option<PathBuf> = None;
     s.send(Msg::Kind(0));
     s.send(Msg::RefreshCredits);
@@ -830,6 +918,8 @@ fn main() {
                 model_lbl.set_label("Pick a model from the list");
                 cost.set_label("");
                 skus = Value::Null;
+                slots.clear();
+                s.send(Msg::ClearImages); // hides the input-image row
                 s.send(Msg::Estimate); // hides the estimate row
                 params = build_params(&mut pgroup, &Value::Null, "Pick a model to see its options", s);
                 fit_params(&mut main, &mut pgroup, params.len());
@@ -883,8 +973,10 @@ fn main() {
                         cost.set_label_color(c(if m.price.is_empty() { MUTED } else { GOOD }));
                         cost.set_label(&esc(&if m.price.is_empty() { "Price not listed".into() } else { format!("Cost:  {}", m.price) }));
                         params = build_params(&mut pgroup, &m.params, "No extra options for this model", s);
-                fit_params(&mut main, &mut pgroup, params.len());
+                        fit_params(&mut main, &mut pgroup, params.len());
                         skus = m.skus.clone();
+                        slots = m.slots.clone();
+                        s.send(Msg::ClearImages);
                         sel = Some(m.id.clone());
                         s.send(Msg::Estimate);
                     }
@@ -893,11 +985,28 @@ fn main() {
             Msg::Estimate => {
                 let e = estimate(&skus, &collect(&params).unwrap_or_default());
                 est.set_label(&esc(&e));
-                pgroup.make_resizable(false);
                 if e.is_empty() { est.hide() } else { est.show() }
-                main.layout();
-                pgroup.make_resizable(true);
-                main.redraw();
+                relayout(&mut main, &mut pgroup);
+            }
+            Msg::AddImages | Msg::ClearImages => {
+                if matches!(msg, Msg::AddImages) {
+                    let mut fc = NativeFileChooser::new(NativeFileChooserType::BrowseMultiFile);
+                    fc.set_filter(if kind == 1 { "Audio\t*.{wav,mp3,m4a,ogg,flac}" } else { "Images\t*.{png,jpg,jpeg,webp,gif}" });
+                    fc.show();
+                    for p in fc.filenames() {
+                        if let Some(role) = slots.get(imgs.len()) {
+                            imgs.push((p, role.clone()));
+                        }
+                    }
+                } else {
+                    imgs.clear();
+                }
+                add_img.set_label(if kind == 1 { "Add voice..." } else { "Add image..." });
+                img_lbl.set_label_color(c(if imgs.is_empty() { MUTED } else { TEXT }));
+                img_lbl.set_label(&esc(&img_text(&imgs, &slots)));
+                if imgs.len() < slots.len() { add_img.activate() } else { add_img.deactivate() }
+                if slots.is_empty() { irow.hide() } else { irow.show() }
+                relayout(&mut main, &mut pgroup);
             }
             Msg::Generate => {
                 let Some(m) = sel.clone() else {
@@ -919,6 +1028,21 @@ fn main() {
                 };
                 body.insert("model".into(), json!(m));
                 body.insert("prompt".into(), json!(p));
+                if !imgs.is_empty() {
+                    match input_parts(&imgs) {
+                        Ok(v) => {
+                            if k == 1 {
+                                body.remove("voice"); // the sample is the voice; some providers reject both
+                            }
+                            body.insert(if k == 2 { "frame_images" } else { "input_references" }.into(), json!(v));
+                        }
+                        Err(e) => {
+                            status.set_label_color(c(BAD));
+                            status.set_label(&esc(&e));
+                            continue;
+                        }
+                    }
+                }
                 gen.deactivate();
                 status.set_label_color(c(ACCENT));
                 status.set_label(&esc(&format!("Generating with {m} ...")));

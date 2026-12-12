@@ -10,6 +10,8 @@ Runs on Windows, Linux and macOS.
 ## Features
 
 - **Image, audio (text-to-speech) and video** generation from one window
+- **Input images** for models that take them: reference images for image editing,
+  first / last frame for image-to-video, voice samples for voice cloning
 - **Every OpenRouter model** for each type, with instant search by id or name
 - **Per-model options** built automatically from what each model supports
   (resolution, aspect ratio, duration, quality, voice, seed, ...)
